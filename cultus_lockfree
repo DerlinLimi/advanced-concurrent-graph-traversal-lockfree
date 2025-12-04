@@ -1,0 +1,314 @@
+// parallel_bfs.cpp
+// Compile: g++ -std=c++17 -O2 -pthread parallel_bfs.cpp -o parallel_bfs
+// Run: ./parallel_bfs [n_nodes] [avg_degree] [num_threads]
+// Example: ./parallel_bfs 100000 6 8
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+#include <queue>
+#include <sstream>
+
+// ---------------------------
+// Lock-free Michael-Scott queue (simplified)
+// ---------------------------
+// NOTE: This implementation intentionally does NOT free popped nodes to
+// avoid introducing unsafe memory reclamation (ABA hazards) in this example.
+// In production, add hazard pointers, epoch-GC, or another safe reclamation
+// scheme. For benchmarking a process-lifetime run this is acceptable.
+
+template<typename T>
+class LFQueue {
+    struct Node {
+        T value;
+        std::atomic<Node*> next;
+        Node(const T& v) : value(v), next(nullptr) {}
+        Node() : value(), next(nullptr) {} // sentinel
+    };
+
+    std::atomic<Node*> head;
+    std::atomic<Node*> tail;
+
+public:
+    LFQueue() {
+        Node* sentinel = new Node(); // leaked until program exit
+        head.store(sentinel);
+        tail.store(sentinel);
+    }
+
+    ~LFQueue() {
+        // Not freeing nodes (see note above).
+    }
+
+    void push(const T& v) {
+        Node* node = new Node(v); // leaked until process exit
+        node->next.store(nullptr);
+        while (true) {
+            Node* last = tail.load(std::memory_order_acquire);
+            Node* next = last->next.load(std::memory_order_acquire);
+            if (last == tail.load(std::memory_order_acquire)) {
+                if (next == nullptr) {
+                    // try to link
+                    if (last->next.compare_exchange_weak(next, node,
+                                                         std::memory_order_release,
+                                                         std::memory_order_relaxed)) {
+                        // swing tail to the inserted node
+                        tail.compare_exchange_strong(last, node,
+                                                     std::memory_order_release,
+                                                     std::memory_order_relaxed);
+                        return;
+                    }
+                } else {
+                    // help move tail
+                    tail.compare_exchange_strong(last, next,
+                                                 std::memory_order_release,
+                                                 std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    bool try_pop(T& result) {
+        while (true) {
+            Node* first = head.load(std::memory_order_acquire);
+            Node* last = tail.load(std::memory_order_acquire);
+            Node* next = first->next.load(std::memory_order_acquire);
+            if (first == head.load(std::memory_order_acquire)) {
+                if (first == last) {
+                    if (next == nullptr) {
+                        return false; // queue empty
+                    }
+                    // tail is falling behind; help advance
+                    tail.compare_exchange_strong(last, next,
+                                                 std::memory_order_release,
+                                                 std::memory_order_relaxed);
+                } else {
+                    // read value before CAS on head
+                    T val = next->value;
+                    if (head.compare_exchange_strong(first, next,
+                                                     std::memory_order_release,
+                                                     std::memory_order_relaxed)) {
+                        result = val;
+                        // Note: we don't delete 'first' to avoid reclamation issues.
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    bool empty() const {
+        Node* first = head.load(std::memory_order_acquire);
+        Node* next = first->next.load(std::memory_order_acquire);
+        return next == nullptr;
+    }
+};
+
+// ---------------------------
+// Graph representation
+// ---------------------------
+
+struct Graph {
+    size_t n;
+    std::vector<std::vector<int>> adj;
+    Graph(size_t n_) : n(n_), adj(n_) {}
+    void add_edge(int u, int v) {
+        adj[u].push_back(v);
+    }
+};
+
+// Generate random undirected graph (Erdos-Renyi like) with average_degree
+Graph make_random_graph(size_t n, int avg_degree, uint64_t seed = 12345) {
+    Graph g(n);
+    std::mt19937_64 rng(seed);
+    std::uniform_int_distribution<int> dist(0, (int)n - 1);
+    // Add approx (n * avg_degree)/2 edges randomly
+    size_t edges = (n * (size_t)avg_degree) / 2;
+    for (size_t i = 0; i < edges; ++i) {
+        int u = dist(rng);
+        int v = dist(rng);
+        if (u == v) continue;
+        g.add_edge(u, v);
+        g.add_edge(v, u);
+    }
+    return g;
+}
+
+// ---------------------------
+// Lock-based BFS (baseline)
+// ---------------------------
+
+size_t bfs_locked(const Graph& g, int start, int num_threads) {
+    std::vector<char> visited(g.n, 0);
+    std::queue<int> q;
+    std::mutex qmu;
+    std::atomic<size_t> nodes_processed{0};
+
+    // push start
+    visited[start] = 1;
+    q.push(start);
+
+    // worker threads pop from queue and process
+    auto worker = [&](int tid) {
+        while (true) {
+            int u = -1;
+            {
+                std::lock_guard<std::mutex> lk(qmu);
+                if (q.empty()) {
+                    // check if all work done
+                    return;
+                }
+                u = q.front();
+                q.pop();
+            }
+            // process u
+            nodes_processed.fetch_add(1, std::memory_order_relaxed);
+            // push neighbors
+            for (int v : g.adj[u]) {
+                bool pushv = false;
+                {
+                    // we only lock to check & set visited
+                    // visited is shared so protect with the same mutex or a separate visited mutex.
+                    // For simplicity use qmu to protect both.
+                    std::lock_guard<std::mutex> lk(qmu);
+                    if (!visited[v]) {
+                        visited[v] = 1;
+                        q.push(v);
+                        pushv = true;
+                    }
+                }
+                (void)pushv;
+            }
+        }
+    };
+
+    std::vector<std::thread> th;
+    for (int t = 0; t < num_threads; ++t) th.emplace_back(worker, t);
+    for (auto &t : th) t.join();
+
+    return nodes_processed.load();
+}
+
+// ---------------------------
+// Lock-free BFS using LFQueue and atomic visited
+// ---------------------------
+
+size_t bfs_lockfree(const Graph& g, int start, int num_threads) {
+    std::vector<std::atomic<char>> visited(g.n);
+    for (size_t i = 0; i < g.n; ++i) visited[i].store(0, std::memory_order_relaxed);
+
+    LFQueue<int> frontier;
+    // mark start atomically
+    char expected = 0;
+    if (visited[start].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        frontier.push(start);
+    }
+
+    std::atomic<size_t> nodes_processed{0};
+    std::atomic<int> active_producers{0};
+    // We'll use a simple termination: threads try to pop; if pop fails, they check
+    // whether queue is empty and everyone else is idle; here we use a cooperative approach:
+    std::atomic<int> working{0};
+
+    auto worker = [&](int tid) {
+        int local_work = 0;
+        while (true) {
+            int u;
+            if (frontier.try_pop(u)) {
+                working.fetch_add(1, std::memory_order_acq_rel);
+                nodes_processed.fetch_add(1, std::memory_order_relaxed);
+                // process neighbors
+                for (int v : g.adj[u]) {
+                    char exp = 0;
+                    if (visited[v].compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+                        frontier.push(v);
+                    }
+                }
+                working.fetch_sub(1, std::memory_order_acq_rel);
+                local_work++;
+            } else {
+                // if no item now, check if others are still working or queue may get items
+                if (working.load(std::memory_order_acquire) == 0 && frontier.empty()) {
+                    // no active workers and queue empty -> done
+                    break;
+                }
+                // else spin-yield briefly
+                std::this_thread::yield();
+            }
+        }
+        // thread exits
+    };
+
+    std::vector<std::thread> th;
+    for (int t = 0; t < num_threads; ++t) th.emplace_back(worker, t);
+    for (auto &t : th) t.join();
+
+    return nodes_processed.load();
+}
+
+// ---------------------------
+// Simple micro-benchmark harness
+// ---------------------------
+
+double time_seconds() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+void run_bench(const Graph& g, int threads) {
+    std::cout << "Nodes: " << g.n << " Threads: " << threads << "\n";
+
+    // run lock-free
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        size_t visited = bfs_lockfree(g, 0, threads);
+        auto t1 = std::chrono::steady_clock::now();
+        double s = std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+        std::cout << "[Lock-free] visited_nodes=" << visited << " time(s)=" << s
+                  << " nodes/s=" << (visited / (s > 0 ? s : 1.0)) << "\n";
+    }
+
+    // run locked baseline
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        size_t visited = bfs_locked(g, 0, threads);
+        auto t1 = std::chrono::steady_clock::now();
+        double s = std::chrono::duration_cast<std::chrono::duration<double>>(t1 - t0).count();
+        std::cout << "[Locked]      visited_nodes=" << visited << " time(s)=" << s
+                  << " nodes/s=" << (visited / (s > 0 ? s : 1.0)) << "\n";
+    }
+
+    std::cout << "----\n";
+}
+
+// ---------------------------
+// main
+// ---------------------------
+
+int main(int argc, char** argv) {
+    size_t n = 100000;
+    int avg_deg = 6;
+    int threads = std::max(1u, std::thread::hardware_concurrency());
+    if (argc >= 2) n = std::stoul(argv[1]);
+    if (argc >= 3) avg_deg = std::stoi(argv[2]);
+    if (argc >= 4) threads = std::stoi(argv[3]);
+
+    std::cout << "Generating graph n=" << n << " avg_deg=" << avg_deg << " ...\n";
+    Graph g = make_random_graph(n, avg_deg, 424242);
+    std::cout << "Graph generated. Running benchmark...\n";
+
+    // test a few thread counts (1, requested, maybe doubled)
+    std::vector<int> tlist = {1, threads};
+    if (threads > 1 && threads != (int)1) tlist.push_back((int)std::min((size_t)threads * 2, (size_t)std::thread::hardware_concurrency()));
+
+    for (int t : tlist) {
+        run_bench(g, t);
+    }
+    return 0;
+}
